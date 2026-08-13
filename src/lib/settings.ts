@@ -62,7 +62,7 @@ export async function saveSettings(values: Record<string, string>) {
       await db
         .insert(appSettings)
         .values({ key, value: trimmed })
-        .onConflictDoUpdate({ target: appSettings.key, set: { value: trimmed } });
+        .onDuplicateKeyUpdate({ set: { value: trimmed } });
     } else {
       await db.delete(appSettings).where(eq(appSettings.key, key));
     }

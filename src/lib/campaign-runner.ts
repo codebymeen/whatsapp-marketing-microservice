@@ -1,21 +1,17 @@
 import { db } from "@/db";
-import {
-  campaigns,
-  contacts,
-  incomingMessages,
-  messageLogs,
-} from "@/db/schema";
-import { asc, eq, sql } from "drizzle-orm";
-import { buildConversation } from "./conversations";
+import { campaigns, messageLogs } from "@/db/schema";
+import { asc, eq } from "drizzle-orm";
+import { processWhatsAppWebhook } from "@/server/webhook";
 import { getWhatsAppConfig } from "./settings";
-import {
-  emitCampaignUpdate,
-  emitLogUpdate,
-  emitMessageNew,
-} from "./socket-server";
+import { emitCampaignUpdate, emitLogUpdate } from "./socket-server";
 import type { Campaign } from "./types";
-import { serializeCampaign, serializeIncoming, serializeLog } from "./types";
-import { sendTemplateMessage, sleep } from "./whatsapp";
+import { serializeCampaign, serializeLog } from "./types";
+import {
+  isRetryableWhatsAppError,
+  sendTemplateMessage,
+  sleep,
+  WhatsAppApiError,
+} from "./whatsapp";
 
 /** Delay between two consecutive sends. Meta limits ~80 msgs/sec per number,
  *  but a conservative ~1 msg/sec avoids hitting rate limits / messaging
@@ -42,10 +38,27 @@ async function fetchCampaign(id: number): Promise<Campaign | null> {
 }
 
 /**
- * Background worker: sends the queued messages of a campaign one by one with
- * a fixed inter-message delay (basic rate limiting), retries with backoff on
- * 429/network errors, persists every status change to MySQL/Postgres and
- * emits Socket.IO events for live dashboard updates.
+ * A process-wide queue keeps separate campaign requests from creating
+ * concurrent send loops. This makes the configured delay a global minimum
+ * between campaign batches rather than a per-request limit that can be
+ * bypassed by calling the endpoint several times.
+ */
+let campaignQueue: Promise<void> = Promise.resolve();
+
+export function enqueueCampaign(campaignId: number): void {
+  campaignQueue = campaignQueue
+    .then(() => runCampaign(campaignId))
+    .catch((error) => {
+      // runCampaign already records its own failures; this catch keeps one
+      // unexpected rejection from permanently breaking the queue.
+      console.error("[campaign] queue error:", error);
+    });
+}
+
+/**
+ * Background worker: sends one campaign sequentially with a fixed
+ * inter-message delay, retries transient Meta/network errors with backoff,
+ * persists each status change to MySQL, and emits Socket.IO progress events.
  */
 export async function runCampaign(campaignId: number): Promise<void> {
   try {
@@ -111,7 +124,11 @@ export async function runCampaign(campaignId: number): Promise<void> {
           if (updated) emitLogUpdate({ log: serializeLog(updated) });
         } catch (err) {
           lastError = err instanceof Error ? err : new Error(String(err));
-          if (attempt < 3) await sleep(2500 * attempt);
+          if (attempt >= 3 || !isRetryableWhatsAppError(err)) break;
+
+          const metaDelay =
+            err instanceof WhatsAppApiError ? err.retryAfterMs : undefined;
+          await sleep(metaDelay ?? 2_500 * attempt);
         }
       }
 
@@ -174,32 +191,36 @@ async function insertDemoReply(to: string, templateName: string) {
   try {
     const body =
       DEMO_REPLIES[Math.floor(Math.random() * DEMO_REPLIES.length)];
-    const [message] = await db
-      .insert(incomingMessages)
-      .values({
-        from: to,
-        to: "business",
-        type: "text",
-        body,
-        metaMessageId: `sim_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        timestamp: new Date(),
-      })
-      .returning();
-
-    await db
-      .insert(contacts)
-      .values({ phone: to, status: "active" })
-      .onConflictDoUpdate({
-        target: contacts.phone,
-        set: {
-          lastMessageAt: new Date(),
-          unreadCount: sql`${contacts.unreadCount} + 1`,
+    const result = await processWhatsAppWebhook({
+      object: "whatsapp_business_account",
+      entry: [
+        {
+          changes: [
+            {
+              field: "messages",
+              value: {
+                metadata: { display_phone_number: "business" },
+                contacts: [
+                  { profile: { name: `Demo ${to.slice(-4)}` }, wa_id: to },
+                ],
+                messages: [
+                  {
+                    from: to,
+                    id: `sim_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                    timestamp: String(Math.floor(Date.now() / 1_000)),
+                    type: "text",
+                    text: { body },
+                  },
+                ],
+              },
+            },
+          ],
         },
-      });
+      ],
+    });
 
-    const conversation = await buildConversation(to);
-    if (conversation) {
-      emitMessageNew({ message: serializeIncoming(message), conversation });
+    if (result.messages !== 1) {
+      throw new Error("Simulated webhook message was not processed");
     }
     console.log(`[demo] generated customer reply for ${to} (${templateName})`);
   } catch (err) {

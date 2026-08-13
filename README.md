@@ -1,328 +1,323 @@
-# WhatsApp Marketing & Webhooks — Full-Stack Microservice
+# WhatsApp Marketing & Webhooks Microservice
 
-> 📹 **[▶️ Watch the video walkthrough](https://www.loom.com/share/YOUR_VIDEO_LINK_HERE)**
-> *← Replace this link with your Loom/Zoom recording demonstrating the architecture, MySQL schema and a live demo (replace this line before submitting).*
+> **Required video walkthrough:** [Watch the demo](https://www.loom.com/share/REPLACE_WITH_YOUR_VIDEO_ID)
+>
+> Before submission, replace the placeholder above with your Loom/Zoom link. The recording should show the architecture, MySQL tables, sending a campaign, and a webhook reply appearing in Live Chat without refreshing.
 
-A full-stack microservice that manages **WhatsApp Business Cloud API** interactions:
+Full-stack TypeScript application for sending WhatsApp template campaigns and receiving customer replies in real time.
 
-- 📨 **Bulk sender** — `POST /campaign/send` accepts up to **50 phone numbers + a template message** and sends them with rate limiting (fixed inter-message delay + retry/backoff on `429`), so Meta's API is never overwhelmed.
-- 🔔 **Webhook endpoint** — `GET`/`POST /webhook/whatsapp` receives incoming customer messages and delivery statuses (sent / delivered / read) from Meta, with verify-token handshake and optional `X-Hub-Signature-256` HMAC validation.
-- 🔌 **Socket.IO** — every webhook message is persisted and instantly emitted to the browser over WebSockets.
-- 💬 **Live Chat View** — replies from customers appear in the chat screen in real time, no refresh needed.
-- 📊 **Campaign Dashboard** — a "Send Campaign" UI with live progress bars, delivery logs and an unread badge.
-- 🗄️ **MySQL** — contact list, sent-message logs and incoming webhook messages are all stored in MySQL (Drizzle ORM).
+- **Backend:** Node.js, Express, Drizzle ORM, Socket.IO
+- **Frontend:** React, Vite, Tailwind CSS
+- **Database:** **MySQL only** (`mysql2`); there is no PostgreSQL fallback
+- **WhatsApp:** Meta WhatsApp Cloud API / Graph API
 
-> **Note on this sandbox:** the hosted preview runs on PostgreSQL because that is what the preview environment provides. The schema is 100% MySQL-compatible — see [Using MySQL](#using-mysql) for the one-minute switch. Everything else (webhooks, bulk sender, sockets, UI) is identical.
+Public repository: <https://github.com/codebymeen/whatsapp-marketing-microservice>
 
----
+## Requirements checklist
 
-## 🧱 Architecture
-
-```
-                    ┌────────────────────────── Meta WhatsApp Cloud API
-                    │  (Graph API v21.0 + webhooks)
-                    │
-   POST /campaign/send ──▶ campaign runner ──▶ POST graph.facebook.com/.../messages
-   (max 50 numbers)        rate limited (~1/s)      │
-                    │        retry + backoff        │
-                    ▼                               ▼
-   GET/POST /webhook/whatsapp ◀─────────────── incoming messages + statuses
-        │ (verify token / HMAC)
-        ▼
-   MySQL (contacts, campaigns, message_logs, incoming_messages, app_settings)
-        │
-        ▼
-   Socket.IO emit ── "message:new" ──▶ Browser dashboard (live chat + progress)
-```
-
-**Stack:** plain **React 19 + Vite** SPA frontend and a standalone **Node.js + Express** backend, exactly as the assignment asks for ("Backend: Node.js/Express, Frontend: React.js"). Drizzle ORM persists to MySQL (auto-detected from `DATABASE_URL`), and a Socket.IO server is attached to the same Express HTTP server.
-
-### Key files
-
-| Path | Purpose |
+| Requirement | Implementation |
 | --- | --- |
-| `server.ts` | **Express backend** — webhook, campaign sender, REST API, Socket.IO, static hosting of the built React app |
-| `src/server/webhook.ts` | Webhook message/status processing (persist + emit) |
-| `vite.config.mts` | Vite build config (React, Tailwind v4, dev proxy to Express) |
-| `index.html` | React SPA entry document |
-| `src/main.tsx` / `src/App.tsx` | React bootstrap (fetch initial data → render dashboard) |
-| `src/db/index.ts` | DB client — **auto-detects MySQL or PostgreSQL** from `DATABASE_URL` |
-| `src/db/schema.ts` | Drizzle schema (PostgreSQL flavor used by the preview) |
-| `src/db/schema.mysql.ts` | **Drop-in MySQL schema** (used for the assignment requirement) |
-| `src/lib/campaign-runner.ts` | Rate limiter, retry/backoff, demo replies, socket emits |
-| `src/lib/whatsapp.ts` | Meta Graph API client (`sendTemplateMessage`, `sendTextMessage`) |
-| `src/lib/socket-server.ts` | Shared Socket.IO server singleton + typed emitters |
-| `src/lib/socket-client.ts` | Browser Socket.IO singleton |
-| `src/components/Dashboard.tsx` | App shell (tabs, connection state, REST polling fallback) |
-| `src/components/ChatView.tsx` | Live chat (real-time incoming replies) |
-| `src/components/CampaignPanel.tsx` | "Send Campaign" form + progress + delivery logs |
-| `src/components/SettingsPanel.tsx` | WhatsApp credentials UI (stored in DB) |
+| Strict MySQL persistence | `src/db/index.ts` rejects non-MySQL URLs; `src/db/schema.ts` defines all MySQL tables |
+| Meta Graph API integration | `src/lib/whatsapp.ts` sends template and free-form text messages |
+| Secure webhook | `GET/POST /webhook/whatsapp`; verify-token handshake and HMAC-SHA256 request verification |
+| Bulk sender | `POST /campaign/send`; validates up to 50 unique numbers and queues sequential sends |
+| Rate limiting | One process-wide queue, configurable delay, timeout, and transient-error retry/backoff |
+| Socket.IO | Incoming messages emit `message:new`; status/campaign changes are also emitted |
+| Campaign dashboard | React form calls `/campaign/send` and displays live progress/logs |
+| Live chat | Socket.IO client displays replies immediately, with REST polling as a fallback |
 
----
+## Architecture
 
-## 🗄️ Database (MySQL)
-
-The contact list, sent-message logs and incoming webhook messages are stored in 5 tables:
-
-- `campaigns` — one row per bulk-send request (template, totals, status)
-- `contacts` — contact list (phone, name, unread count, last message)
-- `message_logs` — every outgoing message with status (`queued → sent → delivered → read / failed`)
-- `incoming_messages` — every webhook message from customers
-- `app_settings` — runtime WhatsApp credentials (key/value)
-
-**MySQL DDL:**
-
-```sql
-CREATE DATABASE whatsapp_hub CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-
-CREATE TABLE campaigns (
-  id INT AUTO_INCREMENT PRIMARY KEY,
-  name VARCHAR(255) NOT NULL,
-  template_name VARCHAR(255) NOT NULL,
-  body_text TEXT NULL,
-  language VARCHAR(16) NOT NULL DEFAULT 'en_US',
-  mode VARCHAR(16) NOT NULL DEFAULT 'simulated',
-  demo_replies TINYINT(1) NOT NULL DEFAULT 1,
-  total INT NOT NULL DEFAULT 0,
-  sent INT NOT NULL DEFAULT 0,
-  failed INT NOT NULL DEFAULT 0,
-  status VARCHAR(16) NOT NULL DEFAULT 'queued',
-  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE contacts (
-  id INT AUTO_INCREMENT PRIMARY KEY,
-  phone VARCHAR(32) NOT NULL UNIQUE,
-  name VARCHAR(255) NULL,
-  status VARCHAR(16) NOT NULL DEFAULT 'active',
-  unread_count INT NOT NULL DEFAULT 0,
-  last_message_at DATETIME NULL,
-  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  INDEX idx_contacts_phone (phone)
-);
-
-CREATE TABLE message_logs (
-  id INT AUTO_INCREMENT PRIMARY KEY,
-  campaign_id INT NULL,
-  contact_id INT NULL,
-  kind VARCHAR(16) NOT NULL DEFAULT 'template',
-  `to` VARCHAR(32) NOT NULL,
-  template_name VARCHAR(255) NOT NULL,
-  body TEXT NULL,
-  status VARCHAR(16) NOT NULL DEFAULT 'queued',
-  meta_message_id VARCHAR(128) NULL,
-  error TEXT NULL,
-  sent_at DATETIME NULL,
-  delivered_at DATETIME NULL,
-  read_at DATETIME NULL,
-  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE SET NULL,
-  FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE SET NULL,
-  INDEX idx_logs_campaign (campaign_id),
-  INDEX idx_logs_to (`to`)
-);
-
-CREATE TABLE incoming_messages (
-  id INT AUTO_INCREMENT PRIMARY KEY,
-  `from` VARCHAR(32) NOT NULL,
-  `to` VARCHAR(32) NOT NULL,
-  type VARCHAR(32) NOT NULL DEFAULT 'text',
-  body TEXT NULL,
-  meta_message_id VARCHAR(128) NULL,
-  `timestamp` DATETIME NOT NULL,
-  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  INDEX idx_incoming_from (`from`)
-);
-
-CREATE TABLE app_settings (
-  `key` VARCHAR(64) PRIMARY KEY,
-  value TEXT NULL
-);
+```text
+React dashboard (:5173 in development)
+        │ REST + Socket.IO
+        ▼
+Express API (:3001 in development)
+        ├── POST /campaign/send
+        │       └── sequential campaign queue
+        │               └── Meta Graph API /{phone-number-id}/messages
+        ├── GET/POST /webhook/whatsapp
+        │       ├── verification token / HMAC validation
+        │       ├── persist message or delivery status in MySQL
+        │       └── emit Socket.IO event
+        └── dashboard REST endpoints
+                │
+                ▼
+              MySQL
 ```
 
-### Switching to MySQL (zero code changes — auto-detect)
+## Important files
 
-`src/db/index.ts` **auto-detects the driver from the `DATABASE_URL` protocol at runtime**:
+| File | Purpose |
+| --- | --- |
+| `server.ts` | Express routes, secure webhook, campaign API, chat APIs, and production static hosting |
+| `src/db/index.ts` | Typed MySQL-only connection pool and Drizzle client |
+| `src/db/schema.ts` | MySQL schema |
+| `drizzle.config.ts` | MySQL Drizzle Kit configuration |
+| `src/lib/whatsapp.ts` | Meta Graph API functions, timeout, and API error handling |
+| `src/lib/campaign-runner.ts` | Sequential queue, rate limit, retry/backoff, persistence, live progress |
+| `src/server/webhook.ts` | Incoming-message and delivery-status processing, deduplication, Socket.IO emits |
+| `src/server/meta-signature.ts` | Constant-time `X-Hub-Signature-256` verification |
+| `src/lib/socket-server.ts` | Socket.IO server and typed emitters |
+| `src/components/CampaignPanel.tsx` | Send Campaign UI and delivery logs |
+| `src/components/ChatView.tsx` | Real-time customer chat UI |
+| `compose.yaml` | Optional local MySQL 8.4 container |
 
-| URL starts with | Driver | Schema |
-| --- | --- | --- |
-| `mysql://` or `mysql2://` | `drizzle-orm/mysql2` + `mysql2` | `src/db/schema.mysql.ts` |
-| `postgresql://` or `postgres://` | `drizzle-orm/node-postgres` + `pg` | `src/db/schema.ts` |
+## MySQL database setup
+
+MySQL is mandatory. `DATABASE_URL` must start with `mysql://`; the server fails at startup for PostgreSQL or any other protocol.
+
+### Option A: Docker Compose
 
 ```bash
-# 1. Ensure mysql2 is installed (both drivers ship in package.json)
-npm i mysql2
-
-# 2. Point .env at MySQL — nothing else changes in the app code:
-DATABASE_URL=mysql://root:root@localhost:3306/whatsapp_hub
-
-# 3. Update drizzle.config.json (used by drizzle-kit only) → "dialect": "mysql"
-# 4. Push the schema
-npx drizzle-kit push
+docker compose up -d mysql
+cp .env.example .env
+npm install
+npm run db:push
 ```
 
-The preview sandbox runs PostgreSQL; when you clone the repo and set a MySQL URL, every import of `@/db` automatically uses MySQL.
+The included container creates a `whatsapp_hub` database and exposes MySQL on `127.0.0.1:3306`. Its development credentials match `.env.example`:
 
----
+```env
+DATABASE_URL=mysql://root:root@127.0.0.1:3306/whatsapp_hub
+```
 
-## 🚀 Running the app
+### Option B: Existing MySQL installation
+
+Create a UTF-8 database and an application user:
+
+```sql
+CREATE DATABASE whatsapp_hub
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+CREATE USER 'whatsapp_app'@'localhost' IDENTIFIED BY 'change-this-password';
+GRANT ALL PRIVILEGES ON whatsapp_hub.* TO 'whatsapp_app'@'localhost';
+FLUSH PRIVILEGES;
+```
+
+Then configure `.env`:
+
+```env
+DATABASE_URL=mysql://whatsapp_app:change-this-password@127.0.0.1:3306/whatsapp_hub
+```
+
+Create/update the tables from the canonical Drizzle schema:
 
 ```bash
 npm install
-# create .env (see below)
-npx drizzle-kit push        # create tables
-npm run dev                 # backend :3001 + React app :5173 (proxied together)
+npm run db:push
 ```
 
-`npm run dev` starts **two processes** via `concurrently`:
+The schema contains:
 
-| Process | URL | What it is |
-| --- | --- | --- |
-| Express + Socket.IO backend (`tsx watch server.ts`) | `http://localhost:3001` | All `/api/*`, `/webhook/*`, `/campaign/*` routes |
-| React dev server (`vite`) | `http://localhost:5173` | Hot-reloaded UI; proxies API & Socket.IO to :3001 |
+- `campaigns` — bulk campaign and progress totals
+- `contacts` — customer list, profile name, last activity, unread count
+- `message_logs` — every outgoing template/text message and its sent/delivered/read/failed state
+- `incoming_messages` — every customer webhook message; Meta message IDs are unique to make retries idempotent
+- `app_settings` — optional dashboard-managed WhatsApp settings
 
-Open **http://localhost:5173** in development.
-
-Production (single process, one port):
+## Environment configuration
 
 ```bash
-npm run build                 # tsc typecheck + vite build → dist/
-npm start                     # Express serves the built React app + API on :3000
+cp .env.example .env
 ```
 
-### Environment variables (`.env`)
-
-### Environment variables (`.env`)
-
-| Variable | Required | Purpose |
+| Variable | Required | Description |
 | --- | --- | --- |
-| `DATABASE_URL` | ✅ | MySQL (or Postgres) connection string |
-| `WHATSAPP_TOKEN` | live mode | System-user access token from Meta |
-| `WHATSAPP_PHONE_NUMBER_ID` | live mode | Phone number ID (test number) |
-| `WHATSAPP_VERIFY_TOKEN` | webhook | Your chosen webhook verify token (default: `dev-verify-token`) |
-| `WHATSAPP_APP_SECRET` | optional | Enables HMAC (`X-Hub-Signature-256`) verification |
-| `WHATSAPP_API_VERSION` | optional | Graph API version (default `v21.0`) |
-| `WHATSAPP_RATE_LIMIT_MS` | optional | Delay between sends (default `900`) |
-| `DEMO_REPLY_DELAY_MS` | optional | Base delay for simulated customer replies (default `6000`) |
+| `DATABASE_URL` | Yes | MySQL URL; no other database engine is accepted |
+| `WHATSAPP_TOKEN` | Live sending | Meta system-user access token |
+| `WHATSAPP_PHONE_NUMBER_ID` | Live sending | WhatsApp Business phone-number ID |
+| `WHATSAPP_VERIFY_TOKEN` | Webhook setup | Private random value used by Meta's GET verification handshake |
+| `WHATSAPP_APP_SECRET` | Live webhook | Meta app secret used to validate `X-Hub-Signature-256` |
+| `WHATSAPP_API_VERSION` | No | Graph API version, default `v21.0` |
+| `WHATSAPP_RATE_LIMIT_MS` | No | Minimum delay between recipients, default `900` ms |
+| `WHATSAPP_REQUEST_TIMEOUT_MS` | No | Graph request timeout, default `15000` ms |
+| `DEMO_REPLY_DELAY_MS` | No | Delay before simulated customer replies |
+| `HOSTNAME` / `PORT` | No | Server bind address and port |
 
-> Without a token the app runs in **simulation mode**: messages are logged as `demo`, and fake customer replies flow through the same webhook pipeline so you can see the live chat working. Credentials can also be entered from the dashboard (**⚙ Settings**) and are stored in MySQL.
+If the token or phone-number ID is missing, sending uses **simulation mode**. It still writes campaigns/messages to MySQL and emits Socket.IO events, but it does not contact Meta. In live mode, `WHATSAPP_APP_SECRET` is mandatory for webhook POST requests; the endpoint fails closed if it is absent.
 
----
+For production, prefer environment variables from a secret manager rather than saving credentials through the dashboard.
 
-## 🧪 Testing the webhook with Ngrok
+## Run the application
 
-1. **Start the app** and expose the backend port:
+Development uses two processes:
 
-   ```bash
-   # Development: the Express backend runs on :3001
-   npm run dev
-   ngrok http 3001
+```bash
+npm run dev
+```
 
-   # Or production-style (single port, serves app + API):
-   npm run build && npm start
-   ngrok http 3000
-   ```
+- React/Vite: <http://localhost:5173>
+- Express/Socket.IO: <http://localhost:3001>
+- Vite proxies `/api`, `/campaign`, `/webhook`, and `/api/socket` to Express.
 
-2. **Meta setup** — in [Meta for Developers](https://developers.facebook.com/):
-   - Create an app → add the **WhatsApp** product.
-   - Add a test phone number (WhatsApp Business Platform → API Setup) → copy the **Phone number ID** and the temporary **access token** (or create a permanent system-user token).
-   - Paste them in the app's ⚙ Settings (or `.env`).
+Production uses one server:
 
-3. **Subscribe the webhook** (App → WhatsApp → Configuration):
+```bash
+npm run build
+PORT=3000 npm start
+```
 
-   ```text
-   Callback URL:  https://<your-id>.ngrok-free.app/webhook/whatsapp
-   Verify token:  dev-verify-token   (or your WHATSAPP_VERIFY_TOKEN)
-   ```
+Open <http://localhost:3000>. Express serves the built React application and all APIs.
 
-   The app answers the `hub.mode=subscribe` handshake with `hub.challenge`.
+## Configure Meta WhatsApp Cloud API
 
-4. **Add field subscriptions**: `messages` (incoming messages) and optionally `message_delivery_statuses`.
+1. Create or open an app at <https://developers.facebook.com/>.
+2. Add the **WhatsApp** product.
+3. In WhatsApp → API Setup, copy the access token and phone-number ID into `.env`.
+4. Copy the app's secret from App Settings → Basic into `WHATSAPP_APP_SECRET`.
+5. Choose a long random `WHATSAPP_VERIFY_TOKEN`; this is your own value, not a token supplied by Meta.
+6. Restart the server after changing `.env`.
+7. The template passed to `/campaign/send` must already be approved for the selected WhatsApp Business account and language.
 
-5. **Test** — send any message from a phone to your test number, and watch it appear in **Live Chat** instantly (Socket.IO). You can also simulate the payload locally:
+The Graph request is sent to:
 
-   ```bash
-   curl -X POST http://localhost:3000/webhook/whatsapp \
-     -H "Content-Type: application/json" \
-     -d '{
-       "entry":[{"changes":[{"value":{
-         "metadata":{"display_phone_number":"15551231234"},
-         "contacts":[{"profile":{"name":"Jane Doe"},"wa_id":"15557778888"}],
-         "messages":[{"from":"15557778888","id":"wamid.TEST1","timestamp":"'"$(date +%s)"'","type":"text","text":{"body":"Hi! I saw your ad."}}]
-       }}]}]
-     }'
-   ```
+```text
+POST https://graph.facebook.com/{version}/{phone-number-id}/messages
+Authorization: Bearer {WHATSAPP_TOKEN}
+```
 
-6. **Webhook verification handshake** (what Meta performs):
+## Test the webhook with Ngrok
 
-   ```bash
-   curl "http://localhost:3000/webhook/whatsapp?hub.mode=subscribe&hub.verify_token=dev-verify-token&hub.challenge=12345"
-   # → 12345
-   ```
+### 1. Start the app and tunnel Express
 
----
+```bash
+npm run dev
+ngrok http 3001
+```
 
-## 📡 API reference
+Use the HTTPS forwarding URL shown by Ngrok, for example:
 
-### `POST /campaign/send` — bulk sender
+```text
+https://abc123.ngrok-free.app
+```
+
+### 2. Subscribe the webhook in Meta
+
+In Meta for Developers → WhatsApp → Configuration:
+
+```text
+Callback URL: https://abc123.ngrok-free.app/webhook/whatsapp
+Verify token:  the exact value of WHATSAPP_VERIFY_TOKEN
+```
+
+Subscribe to the `messages` field. Meta's GET handshake calls:
+
+```text
+GET /webhook/whatsapp?hub.mode=subscribe&hub.verify_token=...&hub.challenge=...
+```
+
+A local handshake test:
+
+```bash
+curl "http://localhost:3001/webhook/whatsapp?hub.mode=subscribe&hub.verify_token=YOUR_VERIFY_TOKEN&hub.challenge=12345"
+# Expected body: 12345
+```
+
+### 3. Send a real test reply
+
+Send a WhatsApp message from a permitted recipient to the Meta test number. Meta signs the POST with the app secret. The server:
+
+1. verifies `X-Hub-Signature-256` against the exact request bytes;
+2. deduplicates and stores the message in MySQL;
+3. updates the contact/unread count;
+4. emits `message:new` through Socket.IO;
+5. displays it instantly in **Live Chat**.
+
+### 4. Signed local webhook test
+
+When `WHATSAPP_APP_SECRET` is configured, an unsigned curl request is correctly rejected with HTTP `401`. Generate a valid local signature as follows:
+
+```bash
+export WHATSAPP_APP_SECRET='your-meta-app-secret'
+PAYLOAD='{"object":"whatsapp_business_account","entry":[{"changes":[{"field":"messages","value":{"metadata":{"display_phone_number":"15551231234"},"contacts":[{"profile":{"name":"Jane Doe"},"wa_id":"15557778888"}],"messages":[{"from":"15557778888","id":"wamid.LOCAL_TEST_1","timestamp":"1735689600","type":"text","text":{"body":"Hi! I saw your campaign."}}]}}]}]}'
+SIGNATURE="sha256=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$WHATSAPP_APP_SECRET" -hex | sed 's/^.* //')"
+
+curl -i -X POST http://localhost:3001/webhook/whatsapp \
+  -H 'Content-Type: application/json' \
+  -H "X-Hub-Signature-256: $SIGNATURE" \
+  --data-binary "$PAYLOAD"
+```
+
+In simulation mode with no app secret, local webhook payloads may be posted unsigned for development. Real/live mode never accepts unsigned webhook traffic.
+
+An end-to-end Socket.IO test script is also included. It signs the request automatically when `WHATSAPP_APP_SECRET` is exported:
+
+```bash
+BASE=http://127.0.0.1:3001 node scripts/socket-e2e-test.cjs
+```
+
+## API reference
+
+### `POST /campaign/send`
+
+Accepts **1–50 unique valid phone numbers**. It returns HTTP `202` immediately; a shared background queue sends recipients sequentially.
 
 ```json
 {
   "phoneNumbers": ["15551234567", "15559876543"],
-  "templateName": "hello_world",
+  "templateName": "spring_offer",
   "language": "en_US",
-  "bodyText": "Spring sale!",
-  "name": "Spring wave 1",
+  "bodyText": "25% off this week",
+  "name": "Spring promotion",
   "demoReplies": true
 }
 ```
 
-- ✅ Max **50 numbers** per request (returns `400` above the limit)
-- ✅ Deduplicates & normalizes numbers
-- ✅ Responds immediately with `campaignId`; sending continues in the background at ~1 message/sec with up to 3 attempts and exponential backoff per message
-- Live progress streams via Socket.IO (`campaign:update`, `log:update`)
+`bodyText`, when present, is sent as the first body parameter (`{{1}}`) of the approved template. The sender retries HTTP `429`, HTTP `5xx`, network, and timeout failures up to three attempts. Non-transient Meta validation errors are not retried.
 
-### `GET/POST /webhook/whatsapp`
+### `GET /webhook/whatsapp`
 
-- `GET` → verify-token handshake (`hub.mode`, `hub.verify_token`, `hub.challenge`)
-- `POST` → processes `value.messages` (incoming) and `value.statuses` (delivery updates); optional HMAC check when `WHATSAPP_APP_SECRET` is set; returns `{ "success": true }` immediately (Meta requires fast 200s)
+Meta verify-token handshake. Returns `hub.challenge` only when mode and token are valid.
 
-### Other endpoints
+### `POST /webhook/whatsapp`
+
+Receives WhatsApp Business Account `messages` and `statuses`. Incoming messages are stored before Socket.IO emission. Status events update `message_logs` with sent, delivered, read, or failed state. Out-of-order callbacks cannot regress a read message back to delivered.
+
+### Dashboard/chat endpoints
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /api/conversations` | All conversations with unread counts |
-| `GET /api/conversations/:phone/messages` | Merged outbound + inbound thread |
-| `POST /api/conversations/:phone/read` | Reset unread badge |
-| `POST /api/messages/send-text` | Manual chat reply `{ to, text }` |
-| `GET /api/campaigns` | Campaign list |
-| `GET /api/campaigns/:id/logs` | Per-campaign delivery log |
-| `GET/POST /api/settings` | Read/save WhatsApp credentials (masked) |
-| `GET /api/socketio` / `GET /api/socket` | Socket.IO bootstrap |
-| `GET /api/health` | Healthcheck |
+| `GET /api/health` | MySQL and Socket.IO health check |
+| `GET /api/campaigns` | Recent campaigns |
+| `GET /api/campaigns/:id/logs` | Delivery logs for one campaign |
+| `GET /api/conversations` | Contact conversation summaries |
+| `GET /api/conversations/:phone/messages` | Merged incoming/outgoing thread |
+| `POST /api/conversations/:phone/read` | Clear unread count |
+| `POST /api/messages/send-text` | Send a free-form customer-service reply |
+| `GET /api/settings` | Credential/configuration state (secrets are masked) |
+| `POST /api/settings` | Save optional runtime WhatsApp settings in MySQL |
 
-### Socket.IO events (path `/api/socket`)
+## Socket.IO events
 
-| Event | Payload | When |
-| --- | --- | --- |
-| `message:new` | `{ message, conversation }` | Customer message received via webhook |
-| `log:update` | `{ log }` | Outgoing message status changed |
-| `campaign:update` | `{ campaign }` | Campaign progress changed |
-| `connected` | `{ id }` | Client socket connected |
+Socket.IO uses path `/api/socket`.
 
-If the WebSocket is unavailable (e.g. a proxy blocks upgrades), the UI automatically falls back to 3-second REST polling — the chat still updates without refresh.
+| Event | Purpose |
+| --- | --- |
+| `connected` | Confirms a new Socket.IO client connection |
+| `message:new` | New incoming customer message and updated conversation |
+| `log:update` | Outgoing message delivery status changed |
+| `campaign:update` | Campaign progress changed |
 
----
+The React client uses Socket.IO first and switches to three-second REST polling if a proxy blocks the WebSocket connection.
 
-## 📤 Pushing to GitHub
+## Validation commands
 
 ```bash
-git init
-git add .
-git commit -m "WhatsApp marketing & webhooks microservice"
-git branch -M main
-git remote add origin https://github.com/<you>/whatsapp-campaign-hub.git
-git push -u origin main
+npm test
+npm run lint
+npm run typecheck
+npm run build
 ```
 
-**Before submitting:** replace the video link at the top of this README with your Loom/Zoom walkthrough, and mention in it: (1) code architecture, (2) MySQL schema, (3) a live demo of sending a campaign and receiving a webhook reply in real time.
+A real MySQL instance is required for `npm run db:push`, server startup, and the end-to-end Socket.IO test.
+
+## Submission checklist
+
+- [x] Backend and frontend source code are in the public GitHub repository
+- [x] MySQL-only persistence is configured and documented
+- [x] Secure Meta webhook and Ngrok testing steps are documented
+- [x] Bulk sender, rate limit, Socket.IO, campaign UI, and live chat are implemented
+- [ ] Replace the placeholder video URL at the top with the final walkthrough
+- [ ] Demonstrate a real Meta test-number flow (or clearly identify simulation mode) in the video
