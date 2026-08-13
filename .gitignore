@@ -1,0 +1,26 @@
+# dependencies
+/node_modules
+
+# Vite build output
+/dist
+
+# local environment secrets
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# logs
+*.log
+npm-debug.log*
+
+# editor / OS
+.DS_Store
+.idea/
+.vscode/
+
+# TypeScript
+*.tsbuildinfo
+
+# drizzle migrations output
+/drizzle
