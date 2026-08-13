@@ -45,15 +45,22 @@ export default function SettingsPanel({ open, onClose }: SettingsPanelProps) {
     setError(null);
     setSaved(false);
     try {
+      // Empty secret fields mean "keep the current value". Only include a
+      // secret when the user typed a replacement; the verify token is always
+      // sent because its current value is loaded into the form.
+      const values: Record<string, string> = {
+        whatsapp_verify_token: verifyToken,
+      };
+      if (token.trim()) values.whatsapp_token = token.trim();
+      if (phoneNumberId.trim()) {
+        values.whatsapp_phone_number_id = phoneNumberId.trim();
+      }
+      if (appSecret.trim()) values.whatsapp_app_secret = appSecret.trim();
+
       const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          whatsapp_token: token,
-          whatsapp_phone_number_id: phoneNumberId,
-          whatsapp_verify_token: verifyToken,
-          whatsapp_app_secret: appSecret,
-        }),
+        body: JSON.stringify(values),
       });
       const data = await res.json();
       if (res.ok) {
@@ -173,7 +180,10 @@ export default function SettingsPanel({ open, onClose }: SettingsPanelProps) {
           </div>
           <div>
             <label className="mb-1.5 block text-xs font-medium text-zinc-400">
-              App secret <span className="text-zinc-600">(optional — enables HMAC webhook verification)</span>
+              App secret{" "}
+              <span className="text-zinc-600">
+                (required for secure live webhooks)
+              </span>
             </label>
             <input
               type="password"

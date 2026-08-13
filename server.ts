@@ -12,19 +12,19 @@
  * Prod: npm run build && npm start  → everything on one port (default 3000)
  */
 import "dotenv/config";
-import crypto from "node:crypto";
 import { createServer } from "node:http";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { sql } from "drizzle-orm";
 import { db } from "@/db";
 import { campaigns, contacts, incomingMessages, messageLogs } from "@/db/schema";
-import { runCampaign, rateLimitMs } from "@/lib/campaign-runner";
+import { enqueueCampaign, rateLimitMs } from "@/lib/campaign-runner";
 import { listConversations } from "@/lib/conversations";
 import { getWhatsAppConfig, saveSettings } from "@/lib/settings";
 import { attachSocketServer, getSocketServer } from "@/lib/socket-server";
 import { serializeCampaign, serializeLog } from "@/lib/types";
 import { normalizePhone, sendTextMessage } from "@/lib/whatsapp";
+import { verifyMetaSignature } from "@/server/meta-signature";
 import { processWhatsAppWebhook } from "@/server/webhook";
 import { asc, desc, eq } from "drizzle-orm";
 
@@ -95,26 +95,50 @@ async function start() {
     const cfg = await getWhatsAppConfig();
     const rawBody = (req as RawBodyRequest).rawBody;
 
-    // Optional HMAC verification with X-Hub-Signature-256 (recommended by Meta).
+    if (!rawBody) {
+      res.status(400).json({ success: false, error: "Request body is required" });
+      return;
+    }
+
+    // Meta signs the exact request bytes with the app secret. Signature
+    // validation is mandatory whenever a secret is configured. A live API
+    // configuration without an app secret fails closed instead of accepting
+    // unauthenticated webhook traffic.
     if (cfg.appSecret) {
-      const header = String(req.get("x-hub-signature-256") ?? "");
-      const provided = header.replace(/^sha256=/, "");
-      const hmac = crypto.createHmac("sha256", cfg.appSecret);
-      if (rawBody) hmac.update(rawBody);
-      const expected = hmac.digest("hex");
-      const a = Buffer.from(provided, "hex");
-      const b = Buffer.from(expected, "hex");
-      if (!provided || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        res.status(401).json({ success: false, error: "Invalid signature" });
+      const valid = verifyMetaSignature(
+        rawBody,
+        req.get("x-hub-signature-256"),
+        cfg.appSecret,
+      );
+      if (!valid) {
+        res.status(401).json({ success: false, error: "Invalid webhook signature" });
         return;
       }
+    } else if (!cfg.simulated) {
+      res.status(503).json({
+        success: false,
+        error: "WHATSAPP_APP_SECRET is required for live webhooks",
+      });
+      return;
     }
 
     let payload: unknown;
     try {
-      payload = rawBody ? JSON.parse(rawBody.toString("utf8")) : req.body;
+      payload = JSON.parse(rawBody.toString("utf8"));
     } catch {
       res.status(400).json({ success: false, error: "Invalid JSON body" });
+      return;
+    }
+
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      (payload as { object?: unknown }).object !== "whatsapp_business_account"
+    ) {
+      res.status(400).json({
+        success: false,
+        error: "Expected a WhatsApp Business Account webhook payload",
+      });
       return;
     }
 
@@ -132,99 +156,132 @@ async function start() {
   /* ------------------------------------------------------------ */
   app.post("/campaign/send", async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
+    if (!Array.isArray(body.phoneNumbers)) {
+      res.status(400).json({
+        success: false,
+        error: "phoneNumbers must be an array",
+      });
+      return;
+    }
 
-    const rawNumbers = body.phoneNumbers;
-    const numbers = (Array.isArray(rawNumbers)
-      ? rawNumbers
-      : String(rawNumbers ?? "")
-          .split(/[\n,;]+/)
-          .map((s) => s.trim())
-    )
-      .map((n) => normalizePhone(String(n)))
-      .filter((n) => n.length >= 6 && n.length <= 15);
+    if (
+      body.phoneNumbers.length === 0 ||
+      body.phoneNumbers.length > MAX_NUMBERS
+    ) {
+      res.status(400).json({
+        success: false,
+        error: `phoneNumbers must contain between 1 and ${MAX_NUMBERS} entries`,
+      });
+      return;
+    }
 
+    const numbers = body.phoneNumbers.map((number) =>
+      normalizePhone(String(number)),
+    );
+    if (numbers.some((number) => number.length < 6 || number.length > 15)) {
+      res.status(400).json({
+        success: false,
+        error:
+          "Every phone number must contain 6–15 digits including its country code",
+      });
+      return;
+    }
     const unique = [...new Set(numbers)];
 
-    if (unique.length === 0) {
-      res.status(400).json({
-        success: false,
-        error: "At least one valid phone number is required",
-      });
-      return;
-    }
-
-    if (unique.length > MAX_NUMBERS) {
-      res.status(400).json({
-        success: false,
-        error: `Maximum ${MAX_NUMBERS} phone numbers per request (received ${unique.length})`,
-      });
-      return;
-    }
-
     const templateName = String(body.templateName ?? "").trim();
-    if (!templateName) {
-      res.status(400).json({ success: false, error: "templateName is required" });
+    if (!/^[a-z0-9_]{1,255}$/.test(templateName)) {
+      res.status(400).json({
+        success: false,
+        error:
+          "templateName is required and may contain lowercase letters, numbers, and underscores only",
+      });
+      return;
+    }
+
+    const language = String(body.language ?? "en_US").trim();
+    if (!/^[a-z]{2,3}_[A-Z]{2}$/.test(language)) {
+      res.status(400).json({
+        success: false,
+        error: "language must be a locale such as en_US",
+      });
       return;
     }
 
     const cfg = await getWhatsAppConfig(true);
-    const language = String(body.language ?? "en_US");
-    const bodyText = body.bodyText ? String(body.bodyText) : null;
+    const bodyText = body.bodyText
+      ? String(body.bodyText).trim().slice(0, 4_096)
+      : null;
     const demoReplies = body.demoReplies !== false;
-    const name = String(body.name ?? `Campaign · ${templateName}`).slice(0, 255);
+    const requestedName = String(body.name ?? "").trim();
+    const name = (requestedName || `Campaign · ${templateName}`).slice(0, 255);
+    const mode = cfg.simulated ? "simulated" : "live";
 
-    const [campaign] = await db
-      .insert(campaigns)
-      .values({
-        name,
-        templateName,
-        bodyText,
-        language,
-        mode: cfg.simulated ? "simulated" : "live",
-        demoReplies,
-        total: unique.length,
-        status: "queued",
-      })
-      .returning();
-
-    for (const phone of unique) {
-      const [contact] = await db
-        .insert(contacts)
-        .values({ phone, status: "active" })
-        .onConflictDoUpdate({
-          target: contacts.phone,
-          set: { status: "active" },
+    // Campaign, contacts, and queued logs are created atomically. A failed DB
+    // write cannot leave a half-created campaign behind.
+    const campaignId = await db.transaction(async (tx) => {
+      const insertedIds = await tx
+        .insert(campaigns)
+        .values({
+          name,
+          templateName,
+          bodyText,
+          language,
+          mode,
+          demoReplies,
+          total: unique.length,
+          status: "queued",
         })
-        .returning();
+        .$returningId();
+      const id = insertedIds[0]?.id;
+      if (!id) throw new Error("MySQL did not return the campaign id");
 
-      await db.insert(messageLogs).values({
-        campaignId: campaign.id,
-        contactId: contact.id,
-        kind: "template",
-        to: phone,
-        templateName,
-        body: bodyText,
-        status: "queued",
-      });
-    }
+      for (const phone of unique) {
+        await tx
+          .insert(contacts)
+          .values({ phone, status: "active" })
+          .onDuplicateKeyUpdate({ set: { status: "active" } });
 
-    // Fire-and-forget: the runner sends with rate limiting in the background.
-    void runCampaign(campaign.id);
+        const contact = (
+          await tx
+            .select()
+            .from(contacts)
+            .where(eq(contacts.phone, phone))
+            .limit(1)
+        )[0];
+        if (!contact) throw new Error(`Contact ${phone} could not be loaded`);
+
+        await tx.insert(messageLogs).values({
+          campaignId: id,
+          contactId: contact.id,
+          kind: "template",
+          to: phone,
+          templateName,
+          body: bodyText,
+          status: "queued",
+        });
+      }
+
+      return id;
+    });
+
+    // The process-wide queue ensures campaign requests do not create parallel
+    // loops that bypass the configured rate limit.
+    enqueueCampaign(campaignId);
 
     console.log(
-      `[campaign] #${campaign.id} "${name}" queued ${unique.length} messages (mode=${campaign.mode})`,
+      `[campaign] #${campaignId} "${name}" queued ${unique.length} messages (mode=${mode})`,
     );
 
-    res.json({
+    res.status(202).json({
       success: true,
-      campaignId: campaign.id,
+      campaignId,
       total: unique.length,
-      mode: campaign.mode,
+      mode,
       simulated: cfg.simulated,
       rateLimitMs: rateLimitMs(),
       message: cfg.simulated
-        ? "No WhatsApp credentials configured — campaign ran in simulation mode."
-        : "Campaign queued. Messages are being sent with rate limiting.",
+        ? "No WhatsApp credentials configured — campaign queued in simulation mode."
+        : "Campaign queued. Messages are sent sequentially with rate limiting.",
     });
   });
 
@@ -333,55 +390,77 @@ async function start() {
     const to = normalizePhone(String(body?.to ?? ""));
     const text = String(body?.text ?? "").trim();
 
-    if (!to || !text) {
-      res.status(400).json({ success: false, error: "`to` and `text` are required" });
+    if (to.length < 6 || to.length > 15 || !text) {
+      res.status(400).json({
+        success: false,
+        error: "A valid `to` number and non-empty `text` are required",
+      });
+      return;
+    }
+    if (text.length > 4_096) {
+      res.status(400).json({ success: false, error: "text is too long" });
       return;
     }
 
     const cfg = await getWhatsAppConfig(true);
 
-    const [contact] = await db
+    await db
       .insert(contacts)
       .values({ phone: to, status: "active" })
-      .onConflictDoUpdate({
-        target: contacts.phone,
+      .onDuplicateKeyUpdate({
         set: { status: "active", lastMessageAt: new Date() },
-      })
-      .returning();
+      });
+    const contact = (
+      await db
+        .select()
+        .from(contacts)
+        .where(eq(contacts.phone, to))
+        .limit(1)
+    )[0];
+    if (!contact) throw new Error(`Contact ${to} could not be loaded`);
 
-    let log;
+    let logValues: typeof messageLogs.$inferInsert;
     try {
       const result = await sendTextMessage(cfg, { to, text });
-      [log] = await db
-        .insert(messageLogs)
-        .values({
-          campaignId: null,
-          contactId: contact.id,
-          kind: "text",
-          to,
-          templateName: "manual_reply",
-          body: text,
-          status: result.simulated ? "simulated" : "sent",
-          metaMessageId: result.messageId,
-          sentAt: new Date(),
-        })
-        .returning();
+      logValues = {
+        campaignId: null,
+        contactId: contact.id,
+        kind: "text",
+        to,
+        templateName: "manual_reply",
+        body: text,
+        status: result.simulated ? "simulated" : "sent",
+        metaMessageId: result.messageId,
+        sentAt: new Date(),
+      };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      [log] = await db
-        .insert(messageLogs)
-        .values({
-          campaignId: null,
-          contactId: contact.id,
-          kind: "text",
-          to,
-          templateName: "manual_reply",
-          body: text,
-          status: "failed",
-          error: message,
-        })
-        .returning();
+      logValues = {
+        campaignId: null,
+        contactId: contact.id,
+        kind: "text",
+        to,
+        templateName: "manual_reply",
+        body: text,
+        status: "failed",
+        error: message,
+      };
     }
+
+    const insertedIds = await db
+      .insert(messageLogs)
+      .values(logValues)
+      .$returningId();
+    const logId = insertedIds[0]?.id;
+    if (!logId) throw new Error("MySQL did not return the message log id");
+    const log = (
+      await db
+        .select()
+        .from(messageLogs)
+        .where(eq(messageLogs.id, logId))
+        .limit(1)
+    )[0];
+    if (!log) throw new Error("Inserted message log could not be loaded");
 
     const serialized = serializeLog(log);
     res.json({ success: true, log: serialized });
@@ -418,6 +497,30 @@ async function start() {
     const values: Record<string, string> = {};
     for (const key of allowedKeys) {
       if (typeof body[key] === "string") values[key] = body[key] as string;
+    }
+
+    const verifyToken = values.whatsapp_verify_token?.trim();
+    if (verifyToken !== undefined && verifyToken.length < 12) {
+      res.status(400).json({
+        success: false,
+        error: "Webhook verify token must be at least 12 characters",
+      });
+      return;
+    }
+    const phoneNumberId = values.whatsapp_phone_number_id?.trim();
+    if (phoneNumberId && !/^\d{5,32}$/.test(phoneNumberId)) {
+      res.status(400).json({
+        success: false,
+        error: "WhatsApp phone number ID must contain digits only",
+      });
+      return;
+    }
+    if (
+      (values.whatsapp_token?.length ?? 0) > 16_384 ||
+      (values.whatsapp_app_secret?.length ?? 0) > 1_024
+    ) {
+      res.status(400).json({ success: false, error: "Credential is too long" });
+      return;
     }
 
     await saveSettings(values);

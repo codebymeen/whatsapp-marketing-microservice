@@ -6,7 +6,10 @@
     "build": "tsc --noEmit && vite build",
     "start": "NODE_ENV=production tsx server.ts",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "db:push": "drizzle-kit push",
+    "db:studio": "drizzle-kit studio"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
@@ -17,7 +20,6 @@
     "drizzle-orm": "0.45.2",
     "express": "^5.2.1",
     "mysql2": "^3.23.3",
-    "pg": "8.20.0",
     "react": "19.2.6",
     "react-dom": "19.2.6",
     "socket.io": "^4.8.3",
@@ -28,12 +30,11 @@
   "devDependencies": {
     "@tailwindcss/postcss": "4.1.17",
     "@types/node": "22.19.15",
-    "@types/pg": "8.18.0",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "drizzle-kit": "0.31.10",
     "eslint": "9.39.4",
-    "postcss": "8.5.8",
+    "postcss": "^8.5.26",
     "tailwindcss": "4.1.17",
     "typescript": "5.9.3"
   }

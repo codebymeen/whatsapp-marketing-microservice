@@ -1,6 +1,7 @@
 /* End-to-end socket test for the Express backend:
  * connect via websocket, POST a webhook payload, and verify the server
  * emits a realtime `message:new` event through Socket.IO. */
+const crypto = require("node:crypto");
 const { io } = require("socket.io-client");
 
 const BASE = process.env.BASE || "http://127.0.0.1:3000";
@@ -59,10 +60,19 @@ async function main() {
       },
     ],
   };
+  const rawBody = JSON.stringify(payload);
+  const headers = { "Content-Type": "application/json" };
+  if (process.env.WHATSAPP_APP_SECRET) {
+    headers["X-Hub-Signature-256"] = `sha256=${crypto
+      .createHmac("sha256", process.env.WHATSAPP_APP_SECRET)
+      .update(rawBody)
+      .digest("hex")}`;
+  }
+
   const res = await fetch(`${BASE}/webhook/whatsapp`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    headers,
+    body: rawBody,
   });
   console.log("   webhook POST status:", res.status, await res.text());
 

@@ -1,11 +1,10 @@
 /**
- * Webhook processing (ported from the Next.js App Router route).
- * Handles incoming customer messages + delivery status updates from Meta,
- * persists them to the database and emits Socket.IO events.
+ * Meta webhook processing: persist incoming messages and delivery statuses in
+ * MySQL, then publish live updates through Socket.IO.
  */
 import { db } from "@/db";
 import { contacts, incomingMessages, messageLogs } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { buildConversation } from "@/lib/conversations";
 import { emitLogUpdate, emitMessageNew } from "@/lib/socket-server";
 import { serializeIncoming, serializeLog } from "@/lib/types";
@@ -45,87 +44,157 @@ function extractBody(msg: Record<string, unknown>): string | null {
   }
 }
 
+function isDuplicateKeyError(error: unknown): boolean {
+  return (error as { code?: string } | null)?.code === "ER_DUP_ENTRY";
+}
+
 async function handleIncomingMessage(
   value: {
     contacts?: unknown[];
     metadata?: { display_phone_number?: string };
   },
   msg: Record<string, unknown>,
-) {
+): Promise<boolean> {
   const from = String(msg.from ?? "").trim();
-  if (!from) return;
+  if (!from) return false;
 
   const body = extractBody(msg);
   const metaMessageId = msg.id ? String(msg.id) : null;
   const epoch = Number(msg.timestamp ?? 0);
   const timestamp =
-    Number.isFinite(epoch) && epoch > 0
-      ? new Date(epoch * 1000)
-      : new Date();
-
-  const [inserted] = await db
-    .insert(incomingMessages)
-    .values({
-      from,
-      to: value.metadata?.display_phone_number ?? "business",
-      type: String(msg.type ?? "text"),
-      body,
-      metaMessageId,
-      timestamp,
-    })
-    .returning();
+    Number.isFinite(epoch) && epoch > 0 ? new Date(epoch * 1_000) : new Date();
 
   // Profile name from value.contacts (wa_id === from).
   let profileName: string | null = null;
-  for (const c of value.contacts ?? []) {
-    const contact = c as { wa_id?: string; profile?: { name?: string } };
+  for (const rawContact of value.contacts ?? []) {
+    const contact = rawContact as {
+      wa_id?: string;
+      profile?: { name?: string };
+    };
     if (contact.wa_id === from && contact.profile?.name) {
-      profileName = contact.profile.name;
+      profileName = contact.profile.name.slice(0, 255);
       break;
     }
   }
 
-  const existing = (
-    await db.select().from(contacts).where(eq(contacts.phone, from))
-  )[0];
+  let inserted: typeof incomingMessages.$inferSelect | null = null;
+  try {
+    inserted = await db.transaction(async (tx) => {
+      // Meta retries deliveries until it receives a successful response. Do
+      // not create duplicate messages or unread counts for the same wamid.
+      if (metaMessageId) {
+        const duplicate = (
+          await tx
+            .select({ id: incomingMessages.id })
+            .from(incomingMessages)
+            .where(eq(incomingMessages.metaMessageId, metaMessageId))
+            .limit(1)
+        )[0];
+        if (duplicate) return null;
+      }
 
-  if (!existing) {
-    await db.insert(contacts).values({
-      phone: from,
-      name: profileName,
-      status: "active",
-      unreadCount: 1,
-      lastMessageAt: timestamp,
+      const insertedIds = await tx
+        .insert(incomingMessages)
+        .values({
+          from,
+          to: value.metadata?.display_phone_number ?? "business",
+          type: String(msg.type ?? "text").slice(0, 32),
+          body,
+          metaMessageId,
+          timestamp,
+        })
+        .$returningId();
+      const id = insertedIds[0]?.id;
+      if (!id) throw new Error("MySQL did not return the incoming message id");
+
+      const message = (
+        await tx
+          .select()
+          .from(incomingMessages)
+          .where(eq(incomingMessages.id, id))
+          .limit(1)
+      )[0];
+      if (!message) throw new Error("Inserted incoming message could not be loaded");
+
+      await tx
+        .insert(contacts)
+        .values({
+          phone: from,
+          name: profileName,
+          status: "active",
+          unreadCount: 1,
+          lastMessageAt: timestamp,
+        })
+        .onDuplicateKeyUpdate({
+          set: {
+            status: "active",
+            unreadCount: sql`${contacts.unreadCount} + 1`,
+            lastMessageAt: timestamp,
+            ...(profileName
+              ? { name: sql`coalesce(${contacts.name}, ${profileName})` }
+              : {}),
+          },
+        });
+
+      return message;
     });
-  } else {
-    await db
-      .update(contacts)
-      .set({
-        name: existing.name ?? profileName,
-        unreadCount: existing.unreadCount + 1,
-        lastMessageAt: timestamp,
-      })
-      .where(eq(contacts.id, existing.id));
+  } catch (error) {
+    // The unique Meta message-id index closes the small race between the
+    // duplicate lookup and insert when identical webhook requests overlap.
+    if (isDuplicateKeyError(error)) return false;
+    throw error;
   }
+
+  if (!inserted) return false;
 
   const conversation = await buildConversation(from);
   if (conversation) {
     emitMessageNew({ message: serializeIncoming(inserted), conversation });
   }
   console.log(`[webhook] incoming ${String(msg.type)} from ${from}`);
+  return true;
 }
 
-async function handleStatusUpdate(status: Record<string, unknown>) {
+const STATUS_RANK: Record<string, number> = {
+  queued: 0,
+  simulated: 1,
+  sent: 2,
+  delivered: 3,
+  read: 4,
+};
+
+async function handleStatusUpdate(
+  status: Record<string, unknown>,
+): Promise<boolean> {
   const metaMessageId = status.id ? String(status.id) : null;
   const state = String(status.status ?? "").toLowerCase();
-  if (!metaMessageId || !state) return;
+  if (
+    !metaMessageId ||
+    !["sent", "delivered", "read", "failed"].includes(state)
+  ) {
+    return false;
+  }
 
-  const at = new Date(Number(status.timestamp ?? 0) * 1000 || Date.now());
-  const set: Record<string, unknown> = {};
+  const epoch = Number(status.timestamp ?? 0);
+  const at =
+    Number.isFinite(epoch) && epoch > 0 ? new Date(epoch * 1_000) : new Date();
+  const changes: {
+    status: string;
+    sentAt?: Date;
+    deliveredAt?: Date;
+    readAt?: Date;
+    error?: string;
+  } = { status: state };
 
-  if (state === "sent") set.sentAt = at;
-  if (state === "delivered") set.deliveredAt = at;
-  if (state === "read") set.readAt = at;
+  if (state === "sent") changes.sentAt = at;
+  if (state === "delivered") changes.deliveredAt = at;
+  if (state === "read") changes.readAt = at;
+  if (state === "failed") {
+    changes.error = JSON.stringify(status.errors ?? "Meta reported a failure").slice(
+      0,
+      8_000,
+    );
+  }
 
   const rows = await db
     .select()
@@ -133,23 +202,36 @@ async function handleStatusUpdate(status: Record<string, unknown>) {
     .where(eq(messageLogs.metaMessageId, metaMessageId));
 
   for (const row of rows) {
+    // Webhook deliveries can arrive out of order. Never regress a message
+    // from read to delivered/sent.
+    if (
+      state !== "failed" &&
+      (STATUS_RANK[state] ?? 0) < (STATUS_RANK[row.status] ?? 0)
+    ) {
+      continue;
+    }
+
     await db
       .update(messageLogs)
-      .set({ status: state as never, ...set })
+      .set(changes)
       .where(eq(messageLogs.id, row.id));
     const updated = (
-      await db.select().from(messageLogs).where(eq(messageLogs.id, row.id))
+      await db
+        .select()
+        .from(messageLogs)
+        .where(eq(messageLogs.id, row.id))
+        .limit(1)
     )[0];
     if (updated) emitLogUpdate({ log: serializeLog(updated) });
   }
-  console.log(`[webhook] status ${state} for ${metaMessageId}`);
+
+  if (rows.length > 0) {
+    console.log(`[webhook] status ${state} for ${metaMessageId}`);
+  }
+  return rows.length > 0;
 }
 
-/**
- * Processes a validated Meta webhook payload:
- *  - value.messages  -> incoming customer messages
- *  - value.statuses  -> delivery/read status updates for sent messages
- */
+/** Process a validated WhatsApp Business Account webhook payload. */
 export async function processWhatsAppWebhook(payload: unknown): Promise<{
   messages: number;
   statuses: number;
@@ -169,20 +251,16 @@ export async function processWhatsAppWebhook(payload: unknown): Promise<{
       };
 
       for (const raw of value.messages ?? []) {
-        try {
-          await handleIncomingMessage(value, raw as Record<string, unknown>);
+        if (
+          await handleIncomingMessage(value, raw as Record<string, unknown>)
+        ) {
           messagesProcessed++;
-        } catch (err) {
-          console.error("[webhook] failed to process incoming message:", err);
         }
       }
 
       for (const raw of value.statuses ?? []) {
-        try {
-          await handleStatusUpdate(raw as Record<string, unknown>);
+        if (await handleStatusUpdate(raw as Record<string, unknown>)) {
           statusesProcessed++;
-        } catch (err) {
-          console.error("[webhook] failed to process status:", err);
         }
       }
     }
